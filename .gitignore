@@ -1,0 +1,12 @@
+# Build outputs
+dist/*.exe
+dist/*.zip
+dist/*.txt
+tests/*.exe
+obj/
+
+# Temporary and editor files
+*.tmp
+*.user
+.vs/
+Thumbs.db
