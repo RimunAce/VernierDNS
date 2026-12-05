@@ -59,24 +59,15 @@ namespace VernierDNS.Tests
                         continue;
                     }
 
-                    ThreadPool.QueueUserWorkItem(delegate(object state)
+                    if (_delayMs > 0)
                     {
-                        try
-                        {
-                            if (_delayMs > 0)
-                            {
-                                Thread.Sleep(_delayMs);
-                            }
-                            string qname = ExtractQName(req);
-                            bool isInvalid = qname.EndsWith(".invalid", StringComparison.OrdinalIgnoreCase);
-                            int rcode = _forcedRCode >= 0 ? _forcedRCode : ((isInvalid && !_hijackNxDomain) ? 3 : 0);
-                            byte[] resp = BuildDnsResponse(req, rcode, _forceTruncated);
-                            _udp.Send(resp, resp.Length, remote);
-                        }
-                        catch
-                        {
-                        }
-                    });
+                        Thread.Sleep(_delayMs);
+                    }
+                    string qname = ExtractQName(req);
+                    bool isInvalid = qname.EndsWith(".invalid", StringComparison.OrdinalIgnoreCase);
+                    int rcode = _forcedRCode >= 0 ? _forcedRCode : ((isInvalid && !_hijackNxDomain) ? 3 : 0);
+                    byte[] resp = BuildDnsResponse(req, rcode, _forceTruncated);
+                    _udp.Send(resp, resp.Length, remote);
                 }
                 catch
                 {
@@ -395,7 +386,7 @@ namespace VernierDNS.Tests
                 testProviders.Add(new DnsProvider("fast", "MockFast", "127.0.0.1", "", "", "", "", DnsCategory.Unfiltered, "", true, true, false));
 
                 Task<List<BenchmarkResult>> task = DnsWireBenchmark.BenchmarkAllAsync(
-                    testProviders, null, CancellationToken.None, 4, sharedPort, 400);
+                    testProviders, null, CancellationToken.None, 4, sharedPort, 1000);
                 List<BenchmarkResult> ranked = task.Result;
 
                 Assert(ranked.Count == 4, "All 4 mock servers returned benchmark results");
