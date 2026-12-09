@@ -19,6 +19,9 @@ namespace VernierDNS.Tests
         private readonly bool _dropAll;
         private readonly int _forcedRCode;
         private readonly bool _forceTruncated;
+        private readonly bool _validateDnssec;
+        private readonly object _queryLock = new object();
+        private readonly List<string> _queriedDomains = new List<string>();
         private volatile bool _running;
         private Thread _thread;
 
@@ -26,11 +29,16 @@ namespace VernierDNS.Tests
         public int Port { get; private set; }
 
         public MockDnsServer(IPAddress bindIp, int port, int delayMs, bool hijackNxDomain, bool dropAll)
-            : this(bindIp, port, delayMs, hijackNxDomain, dropAll, -1, false)
+            : this(bindIp, port, delayMs, hijackNxDomain, dropAll, -1, false, false)
         {
         }
 
         public MockDnsServer(IPAddress bindIp, int port, int delayMs, bool hijackNxDomain, bool dropAll, int forcedRCode, bool forceTruncated)
+            : this(bindIp, port, delayMs, hijackNxDomain, dropAll, forcedRCode, forceTruncated, false)
+        {
+        }
+
+        public MockDnsServer(IPAddress bindIp, int port, int delayMs, bool hijackNxDomain, bool dropAll, int forcedRCode, bool forceTruncated, bool validateDnssec)
         {
             Address = bindIp;
             _delayMs = delayMs;
@@ -38,12 +46,21 @@ namespace VernierDNS.Tests
             _dropAll = dropAll;
             _forcedRCode = forcedRCode;
             _forceTruncated = forceTruncated;
+            _validateDnssec = validateDnssec;
             _udp = new UdpClient(new IPEndPoint(bindIp, port));
             Port = ((IPEndPoint)_udp.Client.LocalEndPoint).Port;
             _running = true;
             _thread = new Thread(ServeLoop);
             _thread.IsBackground = true;
             _thread.Start();
+        }
+
+        public List<string> GetQueriedDomainsSnapshot()
+        {
+            lock (_queryLock)
+            {
+                return new List<string>(_queriedDomains);
+            }
         }
 
         private void ServeLoop()
@@ -64,8 +81,29 @@ namespace VernierDNS.Tests
                         Thread.Sleep(_delayMs);
                     }
                     string qname = ExtractQName(req);
+                    lock (_queryLock)
+                    {
+                        _queriedDomains.Add(qname);
+                    }
                     bool isInvalid = qname.EndsWith(".invalid", StringComparison.OrdinalIgnoreCase);
-                    int rcode = _forcedRCode >= 0 ? _forcedRCode : ((isInvalid && !_hijackNxDomain) ? 3 : 0);
+                    bool isDnssecFail = string.Equals(qname, "dnssec-failed.org", StringComparison.OrdinalIgnoreCase);
+                    int rcode;
+                    if (_forcedRCode >= 0)
+                    {
+                        rcode = _forcedRCode;
+                    }
+                    else if (isDnssecFail && _validateDnssec)
+                    {
+                        rcode = 2;
+                    }
+                    else if (isInvalid && !_hijackNxDomain)
+                    {
+                        rcode = 3;
+                    }
+                    else
+                    {
+                        rcode = 0;
+                    }
                     byte[] resp = BuildDnsResponse(req, rcode, _forceTruncated);
                     _udp.Send(resp, resp.Length, remote);
                 }
@@ -207,6 +245,11 @@ namespace VernierDNS.Tests
             TestErrorRcodeAndTruncationRejection();
             TestDnsLeakVerdictEvaluation();
             TestProviderIconRenderer();
+            TestSwitchPolicyModes();
+            TestSettingsV2MigrationAndExportImport();
+            TestNetworkContextService();
+            TestDnsInspectorService();
+            TestMockUdpBenchmarkV2();
 
             Console.WriteLine();
             Console.WriteLine(string.Format("Summary: {0} passed, {1} failed", _passed, _failed));
@@ -590,6 +633,534 @@ namespace VernierDNS.Tests
             Assert(allRendered && bCustom != null && bCustom.Width == 22,
                 "Rendered 22x22 and 32x32 icons for all 26 built-in providers and custom provider");
             ProviderIconRenderer.DisposeCache();
+        }
+
+        private static void TestSwitchPolicyModes()
+        {
+            Console.WriteLine("13. SwitchPolicyMode (FailoverOnly, FastestInPool, ManualOnly)");
+
+            DnsProvider pPrimary = new DnsProvider("primary", "PrimaryDNS", "1.1.1.1", "", "", "", "https://one.example/dns-query", DnsCategory.Security, "", true, true, false);
+            DnsProvider pBackup1 = new DnsProvider("backup1", "Backup1DNS", "9.9.9.9", "", "", "", "https://nine.example/dns-query", DnsCategory.Security, "", true, true, false);
+            DnsProvider pBackup2 = new DnsProvider("backup2", "Backup2DNS", "8.8.8.8", "", "", "", "", DnsCategory.Unfiltered, "", false, false, false);
+
+            BenchmarkResult rPrimary = new BenchmarkResult();
+            rPrimary.Provider = pPrimary;
+            rPrimary.IsReachable = true;
+            rPrimary.MedianMs = 18.0;
+            rPrimary.Score = 18.0;
+            rPrimary.PacketLossPct = 0.0;
+            rPrimary.DnssecStatus = 1;
+
+            BenchmarkResult rBackup1 = new BenchmarkResult();
+            rBackup1.Provider = pBackup1;
+            rBackup1.IsReachable = true;
+            rBackup1.MedianMs = 12.0;
+            rBackup1.Score = 12.0;
+            rBackup1.PacketLossPct = 0.0;
+            rBackup1.DnssecStatus = 1;
+
+            BenchmarkResult rBackup2 = new BenchmarkResult();
+            rBackup2.Provider = pBackup2;
+            rBackup2.IsReachable = true;
+            rBackup2.MedianMs = 5.0;
+            rBackup2.Score = 5.0;
+            rBackup2.PacketLossPct = 0.0;
+            rBackup2.DnssecStatus = -1;
+
+            List<BenchmarkResult> pool = new List<BenchmarkResult> { rBackup2, rBackup1, rPrimary };
+
+            // 13a. FailoverOnly stays on healthy primary even when backup is faster
+            AppSettings failoverSettings = new AppSettings();
+            failoverSettings.SwitchMode = SwitchPolicyMode.FailoverOnly;
+            failoverSettings.FailoverChainIds = new List<string> { "primary", "backup1", "backup2" };
+            failoverSettings.RecoverToPrimary = true;
+
+            SwitchDecision fStay = AutoSwitchDecider.EvaluatePolicy(pool, "1.1.1.1", failoverSettings, false);
+            Assert(!fStay.ShouldSwitch && fStay.TargetProvider != null && fStay.TargetProvider.Id == "primary",
+                "FailoverOnly stays on healthy #1 primary even when backup has lower latency");
+
+            // 13b. FailoverOnly fails over to backup1 when primary becomes unreachable
+            rPrimary.IsReachable = false;
+            rPrimary.Score = 99999.0;
+            SwitchDecision fFail = AutoSwitchDecider.EvaluatePolicy(pool, "1.1.1.1", failoverSettings, false);
+            Assert(fFail.ShouldSwitch && fFail.TargetProvider != null && fFail.TargetProvider.Id == "backup1",
+                "FailoverOnly fails over from unreachable primary to highest-priority healthy backup1");
+
+            // 13c. FailoverOnly recovers back to primary when primary recovers and RecoverToPrimary=true
+            rPrimary.IsReachable = true;
+            rPrimary.Score = 18.0;
+            rPrimary.PacketLossPct = 0.0;
+            SwitchDecision fRecover = AutoSwitchDecider.EvaluatePolicy(pool, "9.9.9.9", failoverSettings, false);
+            Assert(fRecover.ShouldSwitch && fRecover.TargetProvider != null && fRecover.TargetProvider.Id == "primary",
+                "FailoverOnly recovers back to #1 primary when RecoverToPrimary=true");
+
+            // 13d. FailoverOnly stays on healthy backup when RecoverToPrimary=false
+            failoverSettings.RecoverToPrimary = false;
+            SwitchDecision fNoRecover = AutoSwitchDecider.EvaluatePolicy(pool, "9.9.9.9", failoverSettings, false);
+            Assert(!fNoRecover.ShouldSwitch && fNoRecover.TargetProvider != null && fNoRecover.TargetProvider.Id == "backup1",
+                "FailoverOnly stays on healthy backup when RecoverToPrimary=false");
+
+            // 13e. FastestInPool with DisabledProviderIds + RequireDoh + RequireNoLogs + RequireDnssec
+            AppSettings fastestSettings = new AppSettings();
+            fastestSettings.SwitchMode = SwitchPolicyMode.FastestInPool;
+            fastestSettings.SwitchThresholdMs = 5.0;
+            fastestSettings.DisabledProviderIds = new List<string> { "backup1" };
+            fastestSettings.Scoring.RequireDoh = true;
+            fastestSettings.Scoring.RequireNoLogs = true;
+            fastestSettings.Scoring.RequireDnssec = true;
+
+            SwitchDecision fastestFiltered = AutoSwitchDecider.EvaluatePolicy(pool, "8.8.8.8", fastestSettings, false);
+            Assert(fastestFiltered.ShouldSwitch && fastestFiltered.TargetProvider != null && fastestFiltered.TargetProvider.Id == "primary",
+                "FastestInPool enforces DisabledProviderIds + RequireDoh/NoLogs/Dnssec and picks primary");
+
+            // 13f. Custom ScoringProfile weights
+            ScoringProfile customScore = new ScoringProfile();
+            customScore.JitterWeight = 2.0;
+            customScore.LossPenaltyWeight = 5.0;
+            customScore.HijackPenalty = 500.0;
+            double sLowJitter = customScore.ComputeScore(20.0, 1.0, 0.0, false);
+            double sHighJitter = customScore.ComputeScore(15.0, 10.0, 0.0, false);
+            Assert(sLowJitter < sHighJitter && Math.Abs(sLowJitter - 22.0) < 0.01 && Math.Abs(sHighJitter - 35.0) < 0.01,
+                "Custom ScoringProfile weights jitter and loss into ComputeScore accurately");
+
+            // 13g. ManualOnly never auto-switches unless forceBest=true
+            AppSettings manualSettings = new AppSettings();
+            manualSettings.SwitchMode = SwitchPolicyMode.ManualOnly;
+            rPrimary.IsReachable = false;
+            SwitchDecision mHold = AutoSwitchDecider.EvaluatePolicy(pool, "1.1.1.1", manualSettings, false);
+            Assert(!mHold.ShouldSwitch && mHold.Reason.IndexOf("Manual-only", StringComparison.OrdinalIgnoreCase) >= 0,
+                "ManualOnly never auto-switches even when current DNS is unreachable");
+
+            SwitchDecision mForce = AutoSwitchDecider.EvaluatePolicy(pool, "1.1.1.1", manualSettings, true);
+            Assert(mForce.ShouldSwitch && mForce.TargetProvider != null && mForce.TargetProvider.Id == "backup2",
+                "ManualOnly switches to fastest eligible when forceBest=true");
+        }
+
+        private static void TestSettingsV2MigrationAndExportImport()
+        {
+            Console.WriteLine("14. SettingsStore v1->v2 Migration, Clamping & Export/Import");
+            string tempFile = Path.Combine(Path.GetTempPath(), "vernierdns-v2-test-" + Guid.NewGuid().ToString("N") + ".json");
+            string exportFile = Path.Combine(Path.GetTempPath(), "vernierdns-v2-export-" + Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                // 14a. v1 JSON migration safety
+                string v1Json = "{\"SelectedAdapterId\":\"{ABC}\",\"CategoryFilter\":\"Security\",\"AutoSwitchEnabled\":true,\"ScanIntervalMinutes\":15,\"SwitchThresholdMs\":8.5,\"ThemeMode\":\"Light\"}";
+                File.WriteAllText(tempFile, v1Json, Encoding.UTF8);
+                AppSettings migrated = SettingsStore.Load(tempFile);
+                Assert(migrated.CategoryFilter == "Security" && migrated.ThemeMode == "Light" &&
+                       migrated.SwitchMode == SwitchPolicyMode.FastestInPool &&
+                       migrated.FailoverChainIds != null && migrated.FailoverChainIds.Count == 3 &&
+                       migrated.Scoring != null && migrated.Benchmark != null &&
+                       migrated.NetworkProfiles != null && migrated.DisabledProviderIds != null &&
+                       migrated.PauseOnVpn && migrated.PauseOnCaptivePortal && migrated.RecoverToPrimary,
+                    "v1 settings.json loads cleanly with all v2 defaults and non-null collections");
+
+                // 14b. Clamping and sanitization
+                string dirtyJson = "{\"ScanIntervalMinutes\":1,\"SwitchThresholdMs\":-10,\"Benchmark\":{\"QueriesPerDomain\":99,\"TimeoutMs\":50,\"MaxConcurrency\":999,\"CustomDomains\":[\"Example.COM\",\"bad domain!\",\"example.com\"]},\"Scoring\":{\"JitterWeight\":-5,\"MaxAllowedLossPct\":250}}";
+                File.WriteAllText(tempFile, dirtyJson, Encoding.UTF8);
+                AppSettings clamped = SettingsStore.Load(tempFile);
+                Assert(clamped.ScanIntervalMinutes == 30 &&
+                       Math.Abs(clamped.SwitchThresholdMs - 5.0) < 0.01 &&
+                       clamped.Benchmark.QueriesPerDomain == 5 &&
+                       clamped.Benchmark.TimeoutMs == 300 &&
+                       clamped.Benchmark.MaxConcurrency == 16 &&
+                       clamped.Benchmark.CustomDomains.Count == 1 &&
+                       clamped.Benchmark.CustomDomains[0] == "example.com" &&
+                       Math.Abs(clamped.Scoring.JitterWeight - 0.35) < 0.01 &&
+                       Math.Abs(clamped.Scoring.MaxAllowedLossPct - 100.0) < 0.01,
+                    "Out-of-range v2 fields and invalid custom domains are clamped/sanitized");
+
+                // 14c. ExportToFile / ImportFromFile round-trip
+                AppSettings rich = new AppSettings();
+                rich.SwitchMode = SwitchPolicyMode.FailoverOnly;
+                rich.FailoverChainIds = new List<string> { "quad9-sec", "cloudflare" };
+                rich.RecoverToPrimary = false;
+                rich.DisabledProviderIds = new List<string> { "yandex-basic" };
+                rich.Scoring.JitterWeight = 0.75;
+                rich.Scoring.RequireDoh = true;
+                rich.Scoring.RequireDnssec = true;
+                rich.Benchmark.TransportMode = BenchmarkTransportMode.DohPreferred;
+                rich.Benchmark.CustomDomains = new List<string> { "api.github.com", "pypi.org" };
+                rich.Benchmark.QueriesPerDomain = 3;
+                rich.Benchmark.TimeoutMs = 1800;
+                rich.Benchmark.IncludeUncachedProbe = true;
+                rich.Benchmark.VerifyDnssec = false;
+                rich.Benchmark.MaxConcurrency = 8;
+
+                NetworkProfileRule rule = new NetworkProfileRule();
+                rule.Id = "rule-1";
+                rule.Name = "Corp Wi-Fi";
+                rule.MatchSsid = "CorpNet";
+                rule.MatchAdapterId = "{ADAPTER-1}";
+                rule.Action = NetworkProfileAction.PinProvider;
+                rule.PinnedProviderId = "quad9-sec";
+                rule.UseCustomDohOverride = true;
+                rule.EnableDohOverride = true;
+                rich.NetworkProfiles.Add(rule);
+
+                bool exported = SettingsStore.ExportToFile(rich, exportFile);
+                AppSettings imported = SettingsStore.ImportFromFile(exportFile);
+                Assert(exported &&
+                       imported.SwitchMode == SwitchPolicyMode.FailoverOnly &&
+                       imported.FailoverChainIds.Count == 2 && imported.FailoverChainIds[0] == "quad9-sec" &&
+                       !imported.RecoverToPrimary &&
+                       imported.DisabledProviderIds.Count == 1 && imported.DisabledProviderIds[0] == "yandex-basic" &&
+                       Math.Abs(imported.Scoring.JitterWeight - 0.75) < 0.01 &&
+                       imported.Scoring.RequireDoh && imported.Scoring.RequireDnssec &&
+                       imported.Benchmark.TransportMode == BenchmarkTransportMode.DohPreferred &&
+                       imported.Benchmark.CustomDomains.Count == 2 &&
+                       imported.Benchmark.QueriesPerDomain == 3 &&
+                       imported.Benchmark.TimeoutMs == 1800 &&
+                       imported.Benchmark.IncludeUncachedProbe &&
+                       !imported.Benchmark.VerifyDnssec &&
+                       imported.Benchmark.MaxConcurrency == 8 &&
+                       imported.NetworkProfiles.Count == 1 &&
+                       imported.NetworkProfiles[0].MatchSsid == "CorpNet" &&
+                       imported.NetworkProfiles[0].Action == NetworkProfileAction.PinProvider,
+                    "ExportToFile and ImportFromFile round-trip preserves all v2 settings");
+
+                // 14d. Invalid import rejected
+                File.WriteAllText(tempFile, "{\"UnrelatedKey\":123}", Encoding.UTF8);
+                bool rejectedUnrecognized = false;
+                try
+                {
+                    SettingsStore.ImportFromFile(tempFile);
+                }
+                catch (InvalidDataException)
+                {
+                    rejectedUnrecognized = true;
+                }
+                Assert(rejectedUnrecognized, "ImportFromFile rejects unrecognized JSON objects with InvalidDataException");
+            }
+            finally
+            {
+                if (File.Exists(tempFile)) File.Delete(tempFile);
+                if (File.Exists(exportFile)) File.Delete(exportFile);
+            }
+        }
+
+        private static void TestNetworkContextService()
+        {
+            Console.WriteLine("15. NetworkContextService (SSID parsing, VPN detection, Profile matching)");
+
+            // 15a. ParseWifiSsidFromNetshOutput
+            string netshConnected =
+                "There is 1 interface on the system:\r\n" +
+                "\r\n" +
+                "    Name                   : Wi-Fi\r\n" +
+                "    Description            : Intel(R) Wi-Fi 6E AX211\r\n" +
+                "    State                  : connected\r\n" +
+                "    SSID                   : CoffeeShop_5G\r\n" +
+                "    BSSID                  : aa:bb:cc:dd:ee:ff\r\n";
+            Assert(NetworkContextService.ParseWifiSsidFromNetshOutput(netshConnected) == "CoffeeShop_5G",
+                "ParseWifiSsidFromNetshOutput extracts SSID and ignores BSSID");
+
+            string netshMulti =
+                "    Name                   : Wi-Fi\r\n" +
+                "    State                  : disconnected\r\n" +
+                "    SSID                   : StaleNet\r\n" +
+                "    Name                   : Wi-Fi 2\r\n" +
+                "    State                  : connected\r\n" +
+                "    SSID                   : Office_Secure\r\n" +
+                "    BSSID                  : 11:22:33:44:55:66\r\n";
+            Assert(NetworkContextService.ParseWifiSsidFromNetshOutput(netshMulti) == "Office_Secure",
+                "ParseWifiSsidFromNetshOutput ignores disconnected block and returns connected SSID");
+
+            string netshDisconnected =
+                "    Name                   : Wi-Fi\r\n" +
+                "    State                  : disconnected\r\n";
+            Assert(NetworkContextService.ParseWifiSsidFromNetshOutput(netshDisconnected) == "",
+                "ParseWifiSsidFromNetshOutput returns empty string when disconnected");
+
+            // 15b. DetectVpnFromInterfaceMetadata
+            List<KeyValuePair<string, string>> nicsWithVpn = new List<KeyValuePair<string, string>>();
+            nicsWithVpn.Add(new KeyValuePair<string, string>("Ethernet", "Intel(R) Ethernet Controller"));
+            nicsWithVpn.Add(new KeyValuePair<string, string>("wg-home", "WireGuard Tunnel"));
+            string detectedVpn;
+            bool hasVpn = NetworkContextService.DetectVpnFromInterfaceMetadata(nicsWithVpn, out detectedVpn);
+            Assert(hasVpn && detectedVpn == "wg-home",
+                "DetectVpnFromInterfaceMetadata detects WireGuard tunnel interface");
+
+            List<KeyValuePair<string, string>> nicsNoVpn = new List<KeyValuePair<string, string>>();
+            nicsNoVpn.Add(new KeyValuePair<string, string>("Ethernet", "Realtek PCIe GbE Family Controller"));
+            nicsNoVpn.Add(new KeyValuePair<string, string>("Wi-Fi", "Intel(R) Wi-Fi 6 AX200"));
+            string noVpnName;
+            bool cleanNet = NetworkContextService.DetectVpnFromInterfaceMetadata(nicsNoVpn, out noVpnName);
+            Assert(!cleanNet && noVpnName == "",
+                "DetectVpnFromInterfaceMetadata returns false for normal physical NICs");
+
+            // 15c. MatchProfile precedence: (1) SSID+AdapterId, (2) SSID only, (3) AdapterId only
+            NetworkProfileRule rAdapterOnly = new NetworkProfileRule();
+            rAdapterOnly.Id = "r-adapter";
+            rAdapterOnly.MatchAdapterId = "{ADAPTER-1}";
+            rAdapterOnly.Action = NetworkProfileAction.MonitorOnly;
+
+            NetworkProfileRule rSsidOnly = new NetworkProfileRule();
+            rSsidOnly.Id = "r-ssid";
+            rSsidOnly.MatchSsid = "OfficeWifi";
+            rSsidOnly.Action = NetworkProfileAction.KeepDhcpPause;
+
+            NetworkProfileRule rBoth = new NetworkProfileRule();
+            rBoth.Id = "r-both";
+            rBoth.MatchSsid = "OfficeWifi";
+            rBoth.MatchAdapterId = "{ADAPTER-1}";
+            rBoth.Action = NetworkProfileAction.PinProvider;
+            rBoth.PinnedProviderId = "quad9-sec";
+
+            List<NetworkProfileRule> rules = new List<NetworkProfileRule> { rAdapterOnly, rSsidOnly, rBoth };
+
+            NetworkContext ctxBoth = new NetworkContext();
+            ctxBoth.Ssid = "OfficeWifi";
+            ctxBoth.AdapterId = "{ADAPTER-1}";
+            NetworkProfileRule m1 = NetworkContextService.MatchProfile(ctxBoth, rules);
+            Assert(m1 != null && m1.Id == "r-both",
+                "MatchProfile prioritizes exact SSID + AdapterId over single-field rules");
+
+            NetworkContext ctxSsid = new NetworkContext();
+            ctxSsid.Ssid = "OfficeWifi";
+            ctxSsid.AdapterId = "{OTHER-ADAPTER}";
+            NetworkProfileRule m2 = NetworkContextService.MatchProfile(ctxSsid, rules);
+            Assert(m2 != null && m2.Id == "r-ssid",
+                "MatchProfile falls back to SSID-only match when AdapterId differs");
+
+            NetworkContext ctxAdapter = new NetworkContext();
+            ctxAdapter.Ssid = "HomeWifi";
+            ctxAdapter.AdapterId = "{ADAPTER-1}";
+            NetworkProfileRule m3 = NetworkContextService.MatchProfile(ctxAdapter, rules);
+            Assert(m3 != null && m3.Id == "r-adapter",
+                "MatchProfile falls back to AdapterId-only match when SSID differs");
+
+            NetworkContext ctxNone = new NetworkContext();
+            ctxNone.Ssid = "Cafe";
+            ctxNone.AdapterId = "{OTHER-ADAPTER}";
+            Assert(NetworkContextService.MatchProfile(ctxNone, rules) == null,
+                "MatchProfile returns null when no rule matches");
+        }
+
+        private static byte[] BuildSyntheticDnsPacket(ushort txId, string qname, ushort qtype, int rcode, List<byte[]> answerRrs)
+        {
+            List<byte> pkt = new List<byte>();
+            pkt.Add((byte)(txId >> 8));
+            pkt.Add((byte)(txId & 0xFF));
+            pkt.Add(0x81);
+            pkt.Add((byte)(0x80 | (rcode & 0x0F)));
+            pkt.Add(0x00);
+            pkt.Add(0x01);
+            int anCount = answerRrs != null ? answerRrs.Count : 0;
+            pkt.Add((byte)(anCount >> 8));
+            pkt.Add((byte)(anCount & 0xFF));
+            pkt.Add(0x00);
+            pkt.Add(0x00);
+            pkt.Add(0x00);
+            pkt.Add(0x00);
+
+            string[] labels = qname.Split('.');
+            for (int i = 0; i < labels.Length; i++)
+            {
+                byte[] lb = Encoding.ASCII.GetBytes(labels[i]);
+                pkt.Add((byte)lb.Length);
+                pkt.AddRange(lb);
+            }
+            pkt.Add(0x00);
+            pkt.Add((byte)(qtype >> 8));
+            pkt.Add((byte)(qtype & 0xFF));
+            pkt.Add(0x00);
+            pkt.Add(0x01);
+
+            if (answerRrs != null)
+            {
+                for (int i = 0; i < answerRrs.Count; i++)
+                {
+                    pkt.AddRange(answerRrs[i]);
+                }
+            }
+            return pkt.ToArray();
+        }
+
+        private static byte[] BuildRrWithPtrOwner(ushort ownerPtr, ushort rrType, uint ttl, byte[] rdata)
+        {
+            List<byte> rr = new List<byte>();
+            rr.Add((byte)(0xC0 | ((ownerPtr >> 8) & 0x3F)));
+            rr.Add((byte)(ownerPtr & 0xFF));
+            rr.Add((byte)(rrType >> 8));
+            rr.Add((byte)(rrType & 0xFF));
+            rr.Add(0x00);
+            rr.Add(0x01);
+            rr.Add((byte)((ttl >> 24) & 0xFF));
+            rr.Add((byte)((ttl >> 16) & 0xFF));
+            rr.Add((byte)((ttl >> 8) & 0xFF));
+            rr.Add((byte)(ttl & 0xFF));
+            rr.Add((byte)(rdata.Length >> 8));
+            rr.Add((byte)(rdata.Length & 0xFF));
+            rr.AddRange(rdata);
+            return rr.ToArray();
+        }
+
+        private static byte[] EncodeCompressedSuffixName(string prefixLabel, ushort suffixPtr)
+        {
+            List<byte> buf = new List<byte>();
+            byte[] lb = Encoding.ASCII.GetBytes(prefixLabel);
+            buf.Add((byte)lb.Length);
+            buf.AddRange(lb);
+            buf.Add((byte)(0xC0 | ((suffixPtr >> 8) & 0x3F)));
+            buf.Add((byte)(suffixPtr & 0xFF));
+            return buf.ToArray();
+        }
+
+        private static void TestDnsInspectorService()
+        {
+            Console.WriteLine("16. DnsInspectorService (RFC 1035 multi-record parsing, pointer loop protection & consensus)");
+            ushort tx = 0x4242;
+
+            // A record
+            byte[] pktA = BuildSyntheticDnsPacket(tx, "example.com", DnsInspectorService.QTypeA, 0,
+                new List<byte[]> { BuildRrWithPtrOwner(12, DnsInspectorService.QTypeA, 300, new byte[] { 93, 184, 216, 34 }) });
+            DnsRecordParseResult resA = DnsInspectorService.ParseRecordAnswers(pktA, tx, DnsInspectorService.QTypeA);
+            Assert(resA.Valid && resA.MinTtlSeconds == 300 && resA.Answers.Count == 1 && resA.Answers[0] == "93.184.216.34",
+                "ParseRecordAnswers parses A record with compressed owner pointer");
+
+            // AAAA record
+            byte[] v6Bytes = IPAddress.Parse("2606:2800:220:1:248:1893:25c8:1946").GetAddressBytes();
+            byte[] pktAaaa = BuildSyntheticDnsPacket(tx, "example.com", DnsInspectorService.QTypeAaaa, 0,
+                new List<byte[]> { BuildRrWithPtrOwner(12, DnsInspectorService.QTypeAaaa, 120, v6Bytes) });
+            DnsRecordParseResult resAaaa = DnsInspectorService.ParseRecordAnswers(pktAaaa, tx, DnsInspectorService.QTypeAaaa);
+            Assert(resAaaa.Valid && resAaaa.Answers.Count == 1 && resAaaa.Answers[0] == "2606:2800:220:1:248:1893:25c8:1946",
+                "ParseRecordAnswers parses AAAA record");
+
+            // CNAME with compression pointer back to QNAME (offset 12 = example.com)
+            byte[] cnameRdata = EncodeCompressedSuffixName("cdn", 12);
+            byte[] pktCname = BuildSyntheticDnsPacket(tx, "example.com", DnsInspectorService.QTypeCname, 0,
+                new List<byte[]> { BuildRrWithPtrOwner(12, DnsInspectorService.QTypeCname, 60, cnameRdata) });
+            DnsRecordParseResult resCname = DnsInspectorService.ParseRecordAnswers(pktCname, tx, DnsInspectorService.QTypeCname);
+            Assert(resCname.Valid && resCname.Answers.Count == 1 && resCname.Answers[0] == "cdn.example.com",
+                "ParseRecordAnswers parses CNAME record with compression pointer");
+
+            // NS with compression pointer back to QNAME (offset 12 = example.com)
+            byte[] nsRdata = EncodeCompressedSuffixName("ns1", 12);
+            byte[] pktNs = BuildSyntheticDnsPacket(tx, "example.com", DnsInspectorService.QTypeNs, 0,
+                new List<byte[]> { BuildRrWithPtrOwner(12, DnsInspectorService.QTypeNs, 3600, nsRdata) });
+            DnsRecordParseResult resNs = DnsInspectorService.ParseRecordAnswers(pktNs, tx, DnsInspectorService.QTypeNs);
+            Assert(resNs.Valid && resNs.Answers.Count == 1 && resNs.Answers[0] == "ns1.example.com",
+                "ParseRecordAnswers parses NS record with compression pointer");
+
+            // MX with preference + compressed exchange
+            byte[] exchBytes = EncodeCompressedSuffixName("mail", 12);
+            byte[] mxRdata = new byte[2 + exchBytes.Length];
+            mxRdata[0] = 0x00;
+            mxRdata[1] = 0x0A; // pref 10
+            Buffer.BlockCopy(exchBytes, 0, mxRdata, 2, exchBytes.Length);
+            byte[] pktMx = BuildSyntheticDnsPacket(tx, "example.com", DnsInspectorService.QTypeMx, 0,
+                new List<byte[]> { BuildRrWithPtrOwner(12, DnsInspectorService.QTypeMx, 600, mxRdata) });
+            DnsRecordParseResult resMx = DnsInspectorService.ParseRecordAnswers(pktMx, tx, DnsInspectorService.QTypeMx);
+            Assert(resMx.Valid && resMx.Answers.Count == 1 && resMx.Answers[0] == "10 mail.example.com",
+                "ParseRecordAnswers parses MX record with preference and compression pointer");
+
+            // TXT with two character-strings
+            byte[] s1 = Encoding.UTF8.GetBytes("v=spf1 ");
+            byte[] s2 = Encoding.UTF8.GetBytes("-all");
+            byte[] txtRdata = new byte[2 + s1.Length + s2.Length];
+            txtRdata[0] = (byte)s1.Length;
+            Buffer.BlockCopy(s1, 0, txtRdata, 1, s1.Length);
+            txtRdata[1 + s1.Length] = (byte)s2.Length;
+            Buffer.BlockCopy(s2, 0, txtRdata, 2 + s1.Length, s2.Length);
+            byte[] pktTxt = BuildSyntheticDnsPacket(tx, "example.com", DnsInspectorService.QTypeTxt, 0,
+                new List<byte[]> { BuildRrWithPtrOwner(12, DnsInspectorService.QTypeTxt, 900, txtRdata) });
+            DnsRecordParseResult resTxt = DnsInspectorService.ParseRecordAnswers(pktTxt, tx, DnsInspectorService.QTypeTxt);
+            Assert(resTxt.Valid && resTxt.Answers.Count == 1 && resTxt.Answers[0] == "v=spf1 -all",
+                "ParseRecordAnswers parses multi-chunk TXT record");
+
+            // Malformed pointer loop protection (self-loop at offset 12)
+            byte[] selfLoopPkt = new byte[]
+            {
+                0x42, 0x42, 0x81, 0x80, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01
+            };
+            DnsRecordParseResult selfLoopRes = DnsInspectorService.ParseRecordAnswers(selfLoopPkt, tx, DnsInspectorService.QTypeA);
+            Assert(!selfLoopRes.Valid, "ParseRecordAnswers safely rejects self-referential DNS pointer loop");
+
+            // Mutual two-node pointer loop (offset 12 -> 14, offset 14 -> 12)
+            byte[] mutualLoopPkt = new byte[]
+            {
+                0x42, 0x42, 0x81, 0x80, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0xC0, 0x0E, 0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01
+            };
+            DnsRecordParseResult mutualLoopRes = DnsInspectorService.ParseRecordAnswers(mutualLoopPkt, tx, DnsInspectorService.QTypeA);
+            Assert(!mutualLoopRes.Valid, "ParseRecordAnswers safely rejects mutual two-node DNS pointer loop");
+
+            // MarkConsensusDivergence
+            List<DnsInspectionRow> rows = new List<DnsInspectionRow>();
+            DnsInspectionRow r1 = new DnsInspectionRow();
+            r1.ProviderId = "cf";
+            r1.Success = true;
+            r1.Answers = new List<string> { "93.184.216.34", "93.184.216.35" };
+
+            DnsInspectionRow r2 = new DnsInspectionRow();
+            r2.ProviderId = "q9";
+            r2.Success = true;
+            r2.Answers = new List<string> { "93.184.216.35", "93.184.216.34" };
+
+            DnsInspectionRow r3 = new DnsInspectionRow();
+            r3.ProviderId = "isp";
+            r3.Success = true;
+            r3.Answers = new List<string> { "10.99.99.99" };
+
+            DnsInspectionRow r4 = new DnsInspectionRow();
+            r4.ProviderId = "down";
+            r4.Success = false;
+            r4.Answers = new List<string>();
+
+            rows.Add(r1);
+            rows.Add(r2);
+            rows.Add(r3);
+            rows.Add(r4);
+
+            DnsInspectorService.MarkConsensusDivergence(rows);
+            Assert(!r1.DivergesFromConsensus && !r2.DivergesFromConsensus && r3.DivergesFromConsensus && !r4.DivergesFromConsensus,
+                "MarkConsensusDivergence flags answer-set outlier while ignoring order and failed rows");
+        }
+
+        private static void TestMockUdpBenchmarkV2()
+        {
+            Console.WriteLine("17. DnsWireBenchmark v2 (Custom Domains & DNSSEC SERVFAIL Validation)");
+
+            using (MockDnsServer validating = new MockDnsServer(IPAddress.Parse("127.0.0.11"), 0, 0, false, false, -1, false, true))
+            using (MockDnsServer nonValidating = new MockDnsServer(IPAddress.Parse("127.0.0.12"), validating.Port, 0, false, false, -1, false, false))
+            {
+                DnsProvider pVal = new DnsProvider("val", "MockValidating", "127.0.0.11", "", "", "", "", DnsCategory.Security, "", true, true, false);
+                DnsProvider pNoVal = new DnsProvider("noval", "MockNonValidating", "127.0.0.12", "", "", "", "", DnsCategory.Unfiltered, "", true, false, false);
+
+                BenchmarkConfig cfg = new BenchmarkConfig();
+                cfg.TransportMode = BenchmarkTransportMode.UdpOnly;
+                cfg.CustomDomains = new List<string> { "alpha.example", "beta.example" };
+                cfg.QueriesPerDomain = 2;
+                cfg.TimeoutMs = 800;
+                cfg.VerifyDnssec = true;
+                cfg.IncludeUncachedProbe = false;
+
+                ScoringProfile scoring = new ScoringProfile();
+                scoring.JitterWeight = 0.5;
+
+                List<DnsProvider> providers = new List<DnsProvider> { pVal, pNoVal };
+                List<BenchmarkResult> results = DnsWireBenchmark.BenchmarkAllAsync(
+                    providers, cfg, scoring, null, validating.Port, CancellationToken.None).Result;
+
+                BenchmarkResult resVal = results.Find(delegate(BenchmarkResult r) { return r.Provider.Id == "val"; });
+                BenchmarkResult resNoVal = results.Find(delegate(BenchmarkResult r) { return r.Provider.Id == "noval"; });
+
+                List<string> queriedVal = validating.GetQueriedDomainsSnapshot();
+                bool usedAlpha = queriedVal.Contains("alpha.example");
+                bool usedBeta = queriedVal.Contains("beta.example");
+                bool usedDefaultGoogle = queriedVal.Contains("google.com");
+
+                Assert(resVal != null && resVal.IsReachable && resVal.TotalQueries == 4 && resVal.SuccessCount == 4,
+                    "BenchmarkProviderAsync executes QueriesPerDomain * CustomDomains (4 queries)");
+                Assert(usedAlpha && usedBeta && !usedDefaultGoogle,
+                    "CustomDomains config queries configured domains instead of default domain list");
+                Assert(resVal != null && resVal.DnssecStatus == 1,
+                    "Mock server returning SERVFAIL for dnssec-failed.org sets DnssecStatus=1 (Validated)");
+                Assert(resNoVal != null && resNoVal.DnssecStatus == -1,
+                    "Mock server returning NOERROR with answer for dnssec-failed.org sets DnssecStatus=-1 (Failed)");
+            }
         }
     }
 }

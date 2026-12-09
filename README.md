@@ -2,13 +2,14 @@
   <img src="assets/icon.png" alt="VernierDNS application icon" width="96" height="96" />
   <h1>VernierDNS</h1>
   <p>
-    <strong>Native Windows DNS benchmark, automatic hysteresis switcher, Windows 11 DoH manager, and DNS leak tester.</strong>
+    <strong>Windows DNS Control Plane &amp; Reliability Guard: policy-based failover, per-network DNS profiles, RFC 8484 DoH + UDP benchmarking, multi-resolver DNS inspection, and IPv4/IPv6 leak testing.</strong>
   </p>
   <p>
     <a href="#features">Features</a> &middot;
+    <a href="#who-vernierdns-is-for">Who It Is For</a> &middot;
     <a href="#architecture">Architecture</a> &middot;
-    <a href="#scoring-and-hysteresis">Scoring &amp; Hysteresis</a> &middot;
-    <a href="#dns-leak-test">DNS Leak Test</a> &middot;
+    <a href="#policies-profiles-and-scoring">Policies &amp; Profiles</a> &middot;
+    <a href="#dns-inspector-and-leak-test">Inspector &amp; Leak Test</a> &middot;
     <a href="#building-from-source">Build from Source</a>
   </p>
   <p>
@@ -22,22 +23,50 @@
 
 ---
 
-VernierDNS measures real UDP port-53 DNS resolution latency, jitter, packet loss, and NXDOMAIN hijacking across 26 built-in free public resolvers (plus your own custom servers), compares them against your adapter's current active DNS, and switches automatically only when a healthier resolver delivers a meaningful gain.
+VernierDNS is a native Windows 10/11 DNS control plane and reliability guard. Rather than chasing tiny millisecond fluctuations across arbitrary servers, it gives you deterministic control over how your adapters resolve DNS across home Wi-Fi, public hotspots, corporate networks, and VPNs:
+
+- **Policy-Based Failover Chains** so your adapter stays on your chosen security/privacy provider and fails over only along an explicit priority list without unwanted vendor drift.
+- **Per-Network (SSID / Adapter) DNS Profiles** with automatic **VPN** and **Captive-Portal** auto-pause so hotel login portals and corporate tunnels are never disrupted.
+- **Real UDP + RFC 8484 DoH Wire Benchmarking** with custom test domains, live DNSSEC validation (`dnssec-failed.org`), NXDOMAIN hijack detection, and optional uncached recursive probes.
+- **Multi-Resolver DNS Inspector (`Ctrl+3`)** to compare live `A`, `AAAA`, `TXT`, `MX`, `CNAME`, and `NS` answers across resolvers and spot censorship, hijacking, or propagation divergence.
+- **IPv4 + IPv6 Windows 11 DoH & DNS Leak Testing (`Ctrl+2`)** with one-click IPv6 DNS leak remediation.
+- **Un-Elevated Startup (`asInvoker`)** so benchmarking, DNS inspection, and leak testing work immediately without a UAC prompt, elevating on demand only when changing system settings.
 
 > **Note:** Build `dist\VernierDNS.exe` directly from source with `build.ps1` using the `.NET Framework 4.8` compiler already included on Windows 10 and Windows 11. No Visual Studio or `.NET SDK` download is required.
 
 ---
 
+## Who VernierDNS Is For
+
+VernierDNS is built for Windows users whose DNS needs go beyond setting a single static IP once:
+
+- **Roaming Windows laptops**: Automatically apply pinned DNS rules per Wi-Fi SSID or Ethernet adapter, keep DHCP on captive portals, and pause switching whenever a VPN adapter (WireGuard, Tailscale, OpenVPN, Mullvad, Cisco AnyConnect, GlobalProtect, and others) is active.
+- **Unreliable or hijacking ISPs**: Detect synthetic NXDOMAIN responses, verify real DNSSEC validation (`SERVFAIL` on `dnssec-failed.org`), fail over along a trusted chain (`Quad9 -> Cloudflare Security -> AdGuard`), and automatically recover to primary when healthy.
+- **Windows 11 DoH + IPv6 leak management**: Register both IPv4 and IPv6 DoH templates in Windows 11 (`EnableAutoDoh=2` and `netsh dnsclient`), test the live OS DNS stack for ISP leaks, and close IPv6 DNS leaks in one click.
+- **Developers and network troubleshooting**: Query `A`, `AAAA`, `TXT`, `MX`, `CNAME`, or `NS` records across multiple resolvers simultaneously in **DNS Inspector** to spot split-horizon DNS, stale caches, or censorship.
+
+**When you probably do not need it:** If you run a stationary desktop on stable fiber, never switch networks or VPNs, and already trust a single static DNS provider, setting that provider once in Windows Settings is simpler and perfectly sufficient.
+
+---
+
 ## Features
 
-- **Real RFC 1035 Wire Benchmarking**: Sends genuine UDP DNS `A` queries across seven domains (`google.com`, `cloudflare.com`, `microsoft.com`, `github.com`, `wikipedia.org`, `iana.org`, `ietf.org`), verifies the sender IP and transaction ID, and rejects `FORMERR`, `SERVFAIL`, `REFUSED`, `NXDOMAIN` on real domains, and `TC=1` truncated responses.
-- **NXDOMAIN Hijack Detection**: Sends a randomized `.invalid` probe to catch resolvers or ISP proxies that intercept nonexistent domains with synthetic `A` records.
-- **Baseline Active DNS Comparison**: Injects your adapter's current IPv4 DNS into the benchmark pool automatically so you see how your ISP or router DNS compares before switching.
-- **Anti-Flapping Hysteresis & Rollback**: Evaluates a composite score (`Median + 0.35*Jitter + 2.5*Loss% + HijackPenalty`) and switches automatically only when improvement meets your configured threshold (default `5 ms`) or when the active DNS fails. Verifies resolution after switching and rolls back automatically if the new resolver fails to resolve.
-- **26 Built-In Free Resolvers + Custom Servers**: Includes brand icons, category filtering (`All Free DNS`, `Unfiltered`, `Ad-Blocking`, `Security / Malware`, `Privacy / No-Log`, `Family Safe`), instant search filtering, clickable column sorting, and custom IPv4/DoH server management.
-- **Windows 11 DNS-over-HTTPS (DoH)**: Configures `EnableAutoDoh=2` and registers `netsh dnsclient` DoH templates with UDP fallback when enabled.
-- **Built-In DNS Leak Test**: Probes the Windows OS DNS stack via `bash.ws` (with automatic direct `DnsQuery_W` TXT fallback via `o-o.myaddr.l.google.com` / `whoami.ds.akahelp.net` and `ipwho.is` ASN lookup) to detect whether DNS queries are leaking to your ISP.
-- **Dual Accessible Themes & System Tray**: Switch between warm-charcoal **Dark** and warm-stone **Light** modes (`Ctrl+T`) with WCAG AA verified contrast, full keyboard navigation, network-change debounced rescanning, system tray controls, and optional elevated Windows sign-in startup (`--minimized`).
+- **Three Switch Policies (`SwitchMode`)**:
+  - **Fastest in Pool**: Switches to the lowest-scoring healthy resolver in the active pool when improvement beats `Min Gain` (`SwitchThresholdMs`) or when the current DNS fails.
+  - **Failover Chain**: Evaluates your ordered `FailoverChainIds` list (default: `quad9-sec`, `cloudflare-security`, `adguard-default`), failing over only on health issues and optionally recovering back to `#1` (`RecoverToPrimary`) when healthy.
+  - **Monitor Only**: Benchmarks and alerts without modifying adapter configuration unless you trigger an explicit switch.
+- **Per-Network Profiles & Context Guard (`NetworkContextService`)**:
+  - Detects active Wi-Fi SSID (`netsh wlan show interfaces`), active adapter ID, and active VPN or captive-portal state (`http://www.msftconnecttest.com/connecttest.txt` with redirects disabled).
+  - Matches `NetworkProfileRule` entries by deterministic precedence: `(1) SSID + Adapter`, `(2) SSID only`, `(3) Adapter only`, supporting `UseGlobalPolicy`, `PinProvider`, `KeepDhcpPause`, or `MonitorOnly`, plus per-network category, DoH, and IPv6 overrides.
+- **Real RFC 1035 UDP + RFC 8484 DoH Benchmarking**:
+  - Sends genuine UDP port-53 queries and optional `POST application/dns-message` DoH queries across seven default domains (`google.com`, `cloudflare.com`, `microsoft.com`, `github.com`, `wikipedia.org`, `iana.org`, `ietf.org`) or your own `CustomDomains`.
+  - Configurable `TransportMode` (`UDP Port 53`, `DoH RFC 8484 Preferred`, `Both UDP + DoH`), `QueriesPerDomain` (`1..5`), `TimeoutMs` (`300..5000`), `MaxConcurrency` (`1..16`), `VerifyDnssec`, and `IncludeUncachedProbe`.
+- **26 Built-In Resolvers + Pool & Custom DNS Management**:
+  - Includes brand icons, category filtering (`All Free DNS`, `Unfiltered`, `Ad-Blocking`, `Security / Malware`, `Privacy / No-Log`, `Family Safe`), instant text filtering, clickable column sorting, provider exclusion (`DisabledProviderIds`), and custom IPv4/IPv6/DoH servers.
+- **Windows 11 IPv4 & IPv6 DoH + Safe Rollback**:
+  - Configures `EnableAutoDoh=2`, registers validated IPv4 and IPv6 DoH templates via `netsh dnsclient`, verifies live post-switch resolution, and rolls back automatically to previous static IPv4/IPv6 DNS or DHCP if verification fails.
+- **Dual Accessible Themes, Tray Alerts & JSON Portability**:
+  - Warm-charcoal **Dark** and warm-stone **Light** modes (`Ctrl+T`) with WCAG AA contrast, tray notifications for failover (`NotifyOnFailover`) and hijack detection (`NotifyOnHijack`), and validated **Import JSON / Export JSON** configuration sharing.
 
 ---
 
@@ -45,21 +74,31 @@ VernierDNS measures real UDP port-53 DNS resolution latency, jitter, packet loss
 
 ```mermaid
 flowchart LR
-    A[Active Adapter & Current DNS] --> B[DNS Pool + Current Baseline]
-    B --> C[RFC 1035 UDP Wire Benchmark]
-    C --> D[Score, Jitter, Loss & NXDOMAIN Check]
-    D --> E{Auto-Switch Gain >= Threshold?}
-    E -- Yes --> F[Validate Inputs & Apply via netsh + DoH]
+    A[Adapter, SSID, VPN & Captive Portal] --> B[NetworkProfileRule + SwitchMode]
+    B --> C[RFC 1035 UDP + RFC 8484 DoH Benchmark]
+    C --> D[Score, DNSSEC, Uncached & NXDOMAIN Check]
+    D --> E{AutoSwitchDecider.EvaluatePolicy}
+    E -- Switch / Failover --> F[On-Demand UAC Check + netsh IPv4/IPv6 + DoH]
     F --> G{Post-Switch Resolution OK?}
-    G -- Yes --> H[Flush Cache & Update Tray]
-    G -- No --> I[Rollback to Prior DNS or DHCP]
-    E -- No --> J[Keep Current DNS]
-    H --> K[DNS Leak Test Tab: Verify Egress Resolver ASN]
+    G -- Yes --> H[Flush Cache & Notify Tray]
+    G -- No --> I[Rollback IPv4/IPv6 DNS or DHCP]
+    E -- Hold / Paused --> J[Keep Current DNS]
+    H --> K[DNS Leak Test & DNS Inspector Tabs]
 ```
 
 ---
 
-## Built-In Provider Categories
+## Policies, Profiles, and Scoring
+
+Each reachable resolver receives a composite score (lower is better) configured via `ScoringProfile`:
+
+```text
+Score = MedianMs + (JitterMs * JitterWeight) + (PacketLossPct * LossPenaltyWeight) + (HijackDetected ? HijackPenalty : 0.0)
+```
+
+Default weights are `JitterWeight = 0.35`, `LossPenaltyWeight = 2.5`, `HijackPenalty = 250.0`, and `MaxAllowedLossPct = 20.0`. In **DoH RFC 8484 Preferred** mode, `DohMedianMs` is used when DoH succeeds. You can also enforce capability gates (`RequireDoh`, `RequireNoLogs`, `RequireDnssec`) in **Settings & Profiles** (`Policy & Failover`).
+
+### Built-In Provider Categories
 
 | Category | Included Resolvers |
 |---|---|
@@ -71,28 +110,34 @@ flowchart LR
 
 ---
 
-## Scoring and Hysteresis
+## DNS Inspector and Leak Test
 
-Each reachable resolver receives a composite score (lower is better):
+### DNS Inspector (`Ctrl+3`)
+Switch to **DNS Inspector** (`Ctrl+3`) or right-click any resolver in the benchmark table (`Inspect Domain with this Resolver`) to compare live answers across resolvers:
 
-```text
-Score = MedianMs + (JitterMs * 0.35) + (PacketLossPct * 2.5) + (HijackDetected ? 250.0 : 0.0)
-```
+- Supports `A`, `AAAA`, `TXT`, `MX`, `CNAME`, and `NS` record lookups over UDP port 53 or RFC 8484 DoH (`Use DoH when available`).
+- Query scopes: **Active + Top 6**, **All Enabled**, **Failover Chain**, or a single targeted resolver.
+- Compares normalized answer sets across successful resolvers and flags outliers (`DIVERGENT`) in the consensus banner and results table, then lets you copy the full comparison with **Copy Results**.
 
-During scheduled, startup, or network-change auto-scans:
-1. If your active DNS server is unreachable, hijacked, or above `20%` packet loss, VernierDNS fails over immediately to the top healthy candidate.
-2. Otherwise, VernierDNS switches only if the top healthy candidate (`0%` loss) improves on your active DNS score by at least the configured **Min Gain** (`0`, `3`, `5`, `10`, or `15 ms`).
-3. Clicking **Scan & Switch Best** manually always switches to the `#1` healthy server in the active pool unless it is already active.
+### DNS Leak Test (`Ctrl+2`)
+Switch to **DNS Leak Test** (`Ctrl+2`) and click **Run DNS Leak Test** (or press `F5`):
+
+1. **Primary probe (`bash.ws/dnsleak`)**: Resolves six unique subdomains (`0.<id>.bash.ws` .. `5.<id>.bash.ws`) through the Windows OS DNS stack so your real configured IPv4, IPv6, DoH, or browser/VPN DNS path is exercised, then queries observed egress resolver IPs and ASNs.
+2. **Automatic fallback**: If `bash.ws` is unreachable, VernierDNS queries `o-o.myaddr.l.google.com` and `whoami.ds.akahelp.net` (`TXT` records via `dnsapi.dll!DnsQuery_W` bypassing cache) and resolves ASN metadata through `ipwho.is`.
+3. **Verdict & Quick Remediation**: Compares observed resolver ASNs against your configured DNS provider and client ISP ASN (`NO LEAK`, `LEAK`, `MIXED`, or `ERROR`). When an IPv6 leak is detected while IPv6 DNS is disabled, a one-click **Enable IPv6 DNS & Re-Apply** button lets you remediate it immediately.
 
 ---
 
-## DNS Leak Test
+## Settings, Profiles, and JSON Import/Export
 
-Switch to the **DNS Leak Test** tab (`Ctrl+2`) and click **Run DNS Leak Test** (or press `F5`):
+Open **Settings & Profiles** from the Benchmark control strip to configure four tabs (`Ctrl+1..4`):
 
-1. **Primary probe (`bash.ws/dnsleak`)**: Resolves six unique subdomains (`0.<id>.bash.ws` .. `5.<id>.bash.ws`) through the Windows OS DNS stack so your real configured IPv4, IPv6, DoH, or browser/VPN DNS path is exercised, then queries the observed egress resolver IPs and ASNs.
-2. **Automatic fallback**: If `bash.ws` is unreachable, VernierDNS queries `o-o.myaddr.l.google.com` and `whoami.ds.akahelp.net` (`TXT` records via `dnsapi.dll!DnsQuery_W` bypassing cache) and resolves ASN metadata through `ipwho.is`.
-3. **Verdict**: Compares observed resolver ASNs against both your configured DNS provider and your client ISP ASN, reporting `NO LEAK`, `LEAK`, `MIXED`, or `ERROR` with concrete remediation guidance (such as enabling IPv6 DNS or Windows 11 DoH).
+1. **Policy & Failover (`Ctrl+1`)**: Switch policy mode (`Fastest in Pool`, `Failover Chain Only`, `Monitor Only`), ordered failover chain (`FailoverChainIds`), `RecoverToPrimary`, `PauseOnVpn`, `PauseOnCaptivePortal`, `NotifyOnFailover`, `NotifyOnHijack`, scoring weights, and `RequireDoh` / `RequireNoLogs` / `RequireDnssec` gates.
+2. **Network Profiles (`Ctrl+2`)**: Inspect live network context (`Capture Current Network`) and manage per-SSID / per-adapter `NetworkProfileRule` entries (`UseGlobalPolicy`, `PinProvider`, `KeepDhcpPause`, `MonitorOnly`, category override, DoH override, and IPv6 override).
+3. **Benchmark & Probes (`Ctrl+3`)**: Select transport (`UDP Port 53`, `DoH RFC 8484 Preferred`, `Both UDP + DoH`), edit `CustomDomains`, adjust `QueriesPerDomain` (`1..5`), `TimeoutMs` (`300..5000`), `MaxConcurrency` (`1..16`), `IncludeUncachedProbe`, `VerifyDnssec`, and toggle individual built-in providers (`DisabledProviderIds`).
+4. **Custom DNS & System (`Ctrl+4`)**: Manage custom IPv4/IPv6/DoH servers, toggle IPv6 DNS, Windows 11 DoH, network-change rescanning, sign-in startup, tray behavior, **Import JSON...**, **Export JSON...**, and **Reset Defaults**.
+
+Settings are stored atomically in `%APPDATA%\VernierDNS\settings.json` (with automatic v1-to-v2 sanitization and legacy read migration from `%APPDATA%\DnsPulse\settings.json`).
 
 ---
 
@@ -100,24 +145,21 @@ Switch to the **DNS Leak Test** tab (`Ctrl+2`) and click **Run DNS Leak Test** (
 
 | Shortcut | Action |
 |---|---|
-| `Ctrl+1` / `Ctrl+2` | Switch between `DNS Benchmark` and `DNS Leak Test` views |
-| `F5` | Run `Scan Only` (Benchmark view) or `Run DNS Leak Test` (Leak Test view) |
+| `Ctrl+1` / `Ctrl+2` / `Ctrl+3` | Switch between `DNS Benchmark`, `DNS Leak Test`, and `DNS Inspector` (or tabs `1..4` inside `Settings & Profiles`) |
+| `F5` | Run `Scan Only` (`DNS Benchmark`), `Run DNS Leak Test` (`DNS Leak Test`), or `Run Lookup` (`DNS Inspector`) |
 | `Ctrl+Shift+S` | Run `Scan & Switch Best` |
-| `Enter` | Switch active adapter to the selected table row |
+| `Enter` | Switch active adapter to the selected benchmark row, run lookup in the Inspector domain box, or save inside `Settings & Profiles` |
 | `Ctrl+T` | Toggle Dark / Light theme and persist `ThemeMode` |
 | `Ctrl+L` | Open `Activity Log` |
-| `Esc` | Cancel an active scan or leak test, or close open dialogs |
+| `Esc` | Cancel an active scan, leak test, or DNS lookup, or close open dialogs |
 
 ---
 
 ## Quick Start
 
-1. Download `VernierDNS.exe` or `VernierDNS-v1.0.0-win.zip` from the [latest GitHub Release](https://github.com/RimunAce/VernierDNS/releases/latest) (or build from source below).
-2. Double-click `dist\VernierDNS.exe` and accept the UAC elevation prompt (or run un-elevated in read-only mode to benchmark without changing adapter settings).
-3. Select your active Wi-Fi or Ethernet adapter and click **Scan & Switch Best**.
-4. Optionally enable **Auto-Switch**, choose a pool (for example, **Ad-Blocking** or **Privacy / No-Log**), toggle **Windows 11 DoH**, and configure sign-in startup in **Settings & Custom DNS**.
-
-Settings are saved atomically to `%APPDATA%\VernierDNS\settings.json` (with automatic read migration from `%APPDATA%\DnsPulse\settings.json`).
+1. Download `VernierDNS.exe` or `VernierDNS-v2.0.0-win.zip` from the [latest GitHub Release](https://github.com/RimunAce/VernierDNS/releases/latest) (or build from source below).
+2. Double-click `dist\VernierDNS.exe`. VernierDNS starts un-elevated (`asInvoker`) with no UAC prompt so you can benchmark resolvers, inspect records, and run leak tests immediately.
+3. Select your active Wi-Fi or Ethernet adapter and click **Scan & Switch Best** (or configure a **Failover Chain** and **Network Profiles** under **Settings & Profiles**). If you are un-elevated when applying a change, click **Elevate as Admin** in the banner or Hero bar to grant administrator rights on demand.
 
 ---
 
@@ -137,7 +179,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 powershell -ExecutionPolicy Bypass -File .\build.ps1 -SkipTests
 
 # Build with an explicit semantic version
-powershell -ExecutionPolicy Bypass -File .\build.ps1 -Version 1.0.0
+powershell -ExecutionPolicy Bypass -File .\build.ps1 -Version 2.0.0
 ```
 
 ---
@@ -156,31 +198,33 @@ VernierDNS/
 ├── src/
 │   ├── AppIconGenerator.cs     # Runtime window & tray icon loader/renderer
 │   ├── DarkTheme.cs            # Dual Dark/Light theme, RoundedPanel, ThemedComboBox, ThemedCheckBox
+│   ├── DnsInspectorService.cs  # Multi-resolver RFC 1035 parser & consensus divergence engine
 │   ├── DnsLeakTestService.cs   # Windows OS DNS leak probe & ASN verdict engine
-│   ├── DnsWireBenchmark.cs     # RFC 1035 UDP DNS benchmark & hijack detector
-│   ├── MainForm.cs             # Primary UI, system tray, timers, network-change listener
-│   ├── Models.cs               # Provider catalog, scoring, and AutoSwitchDecider
-│   ├── NetworkDnsManager.cs    # Validated netsh, Windows 11 DoH, Task Scheduler, rollback
+│   ├── DnsWireBenchmark.cs     # RFC 1035 UDP + RFC 8484 DoH benchmark, DNSSEC & uncached probes
+│   ├── MainForm.cs             # 3-tab UI, network context badges, system tray, timers, shortcuts
+│   ├── Models.cs               # Policies, scoring, benchmark config, network profiles & catalog
+│   ├── NetworkContextService.cs# Wi-Fi SSID, VPN adapter, captive-portal detection & profile matching
+│   ├── NetworkDnsManager.cs    # Validated netsh IPv4/IPv6, Windows 11 DoH, elevation & rollback
 │   ├── Program.cs              # Single-instance mutex, TLS 1.2 setup, error logging
 │   ├── ProviderIconRenderer.cs # Cached 22x22 and 32x32 geometric provider emblems
-│   ├── SettingsDialog.cs       # Automation behavior & custom DNS server manager
-│   └── SettingsStore.cs        # Atomic JSON persistence in %APPDATA%\VernierDNS
+│   ├── SettingsDialog.cs       # 4-tab Policy, Network Profiles, Benchmark & Custom DNS dialog
+│   └── SettingsStore.cs        # Atomic JSON persistence, sanitization & Import/Export JSON
 ├── tests/
 │   └── VernierDNSTests.cs      # Unit & live local mock-UDP integration tests
-├── app.manifest                # UAC requireAdministrator & PerMonitorV2 DPI manifest
+├── app.manifest                # asInvoker elevation & PerMonitorV2 DPI manifest
 ├── build.ps1                   # Zero-dependency PowerShell + csc.exe build script
 ├── CHANGELOG.md
 ├── CONTRIBUTING.md
 ├── DESIGN.md                   # Precision Network Instrument spec & WCAG AA contrast audit
 ├── LICENSE                     # MIT License
-└── SECURITY.md                 # Elevation rationale, input validation & disclosure policy
+└── SECURITY.md                 # On-demand elevation rationale, input validation & disclosure policy
 ```
 
 ---
 
-## Security and UAC Elevation
+## Security and On-Demand UAC Elevation
 
-VernierDNS embeds `requireAdministrator` in `app.manifest` because Windows restricts `netsh` adapter DNS changes, `EnableAutoDoh` / `netsh dnsclient` DoH rules, and elevated Task Scheduler logon entries (`VernierDNSAutoStart`) to administrators. All IPv4, IPv6, adapter name, and `https://` DoH template inputs are validated before any external command executes. See [SECURITY.md](SECURITY.md) for full details.
+VernierDNS embeds `asInvoker` in `app.manifest` so read-only benchmarking, DNS inspection, and leak testing run without administrator rights. Administrator privileges are requested on demand only when modifying adapter IPv4/IPv6 DNS servers, configuring Windows 11 DoH templates, or managing the `VernierDNSAutoStart` scheduled logon task. All IPv4, IPv6, adapter name, SSID, custom domain, `https://` DoH template, and imported JSON inputs are validated before use. See [SECURITY.md](SECURITY.md) for full details.
 
 ---
 

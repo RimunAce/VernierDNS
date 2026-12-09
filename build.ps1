@@ -1,6 +1,6 @@
 param(
     [switch]$SkipTests,
-    [string]$Version = "1.0.0"
+    [string]$Version = "2.0.0"
 )
 
 $ErrorActionPreference = 'Stop'
@@ -143,8 +143,8 @@ $assemblyInfoPath = Join-Path $objDir 'AssemblyInfo.cs'
 $assemblyInfoContent = @"
 using System.Reflection;
 
-[assembly: AssemblyTitle("VernierDNS - Windows DNS benchmark, auto-switcher, and leak test")]
-[assembly: AssemblyDescription("Windows DNS benchmark, auto-switcher, and leak test")]
+[assembly: AssemblyTitle("VernierDNS - Windows DNS Control Plane, Benchmark & Inspector")]
+[assembly: AssemblyDescription("Windows DNS control plane, policy-based auto-switcher, benchmark, leak test, and inspector")]
 [assembly: AssemblyCompany("VernierDNS Contributors")]
 [assembly: AssemblyProduct("VernierDNS")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 VernierDNS Contributors")]
@@ -162,7 +162,9 @@ $srcFiles = @(
     (Join-Path $root 'src\Models.cs'),
     (Join-Path $root 'src\SettingsStore.cs'),
     (Join-Path $root 'src\DnsWireBenchmark.cs'),
+    (Join-Path $root 'src\DnsInspectorService.cs'),
     (Join-Path $root 'src\DnsLeakTestService.cs'),
+    (Join-Path $root 'src\NetworkContextService.cs'),
     (Join-Path $root 'src\NetworkDnsManager.cs'),
     (Join-Path $root 'src\ProviderIconRenderer.cs'),
     (Join-Path $root 'src\DarkTheme.cs'),
@@ -200,7 +202,9 @@ $testSrc = @(
     (Join-Path $root 'src\Models.cs'),
     (Join-Path $root 'src\SettingsStore.cs'),
     (Join-Path $root 'src\DnsWireBenchmark.cs'),
+    (Join-Path $root 'src\DnsInspectorService.cs'),
     (Join-Path $root 'src\DnsLeakTestService.cs'),
+    (Join-Path $root 'src\NetworkContextService.cs'),
     (Join-Path $root 'src\NetworkDnsManager.cs'),
     (Join-Path $root 'src\ProviderIconRenderer.cs'),
     (Join-Path $testsDir 'VernierDNSTests.cs')

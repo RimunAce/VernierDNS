@@ -50,10 +50,19 @@ namespace VernierDNS
 
         public static bool RelaunchElevated()
         {
+            return RelaunchElevated("");
+        }
+
+        public static bool RelaunchElevated(string extraArgs)
+        {
             try
             {
                 ProcessStartInfo psi = new ProcessStartInfo();
                 psi.FileName = Application.ExecutablePath;
+                if (!string.IsNullOrEmpty(extraArgs))
+                {
+                    psi.Arguments = extraArgs;
+                }
                 psi.Verb = "runas";
                 psi.UseShellExecute = true;
                 Process.Start(psi);
@@ -316,6 +325,36 @@ namespace VernierDNS
             }
         }
 
+        private static bool IsIpv6DhcpEnabled(AdapterInfo adapter)
+        {
+            if (adapter == null || string.IsNullOrEmpty(adapter.Id))
+            {
+                return true;
+            }
+            try
+            {
+                string subKey = @"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\" + adapter.Id;
+                using (RegistryKey key = Registry.LocalMachine.OpenSubKey(subKey, false))
+                {
+                    if (key == null)
+                    {
+                        return true;
+                    }
+                    object val = key.GetValue("NameServer");
+                    if (val == null)
+                    {
+                        return true;
+                    }
+                    string ns = val as string;
+                    return string.IsNullOrEmpty(ns) || ns.Trim().Length == 0;
+                }
+            }
+            catch
+            {
+                return adapter.CurrentIpv6Dns == null || adapter.CurrentIpv6Dns.Count == 0;
+            }
+        }
+
         public static DnsOperationResult ApplyDns(AdapterInfo adapter, DnsProvider provider, bool enableDoh, bool configureIpv6)
         {
             DnsOperationResult res = new DnsOperationResult();
@@ -376,6 +415,7 @@ namespace VernierDNS
             }
 
             bool wasDhcp = IsDhcpEnabled(adapter);
+            bool wasIpv6Dhcp = IsIpv6DhcpEnabled(adapter);
             List<string> prevIpv4 = adapter.CurrentIpv4Dns != null ? new List<string>(adapter.CurrentIpv4Dns) : new List<string>();
             List<string> prevIpv6 = adapter.CurrentIpv6Dns != null ? new List<string>(adapter.CurrentIpv6Dns) : new List<string>();
 
@@ -399,7 +439,8 @@ namespace VernierDNS
                         safeName, provider.SecondaryIPv4));
             }
 
-            if (configureIpv6 && !string.IsNullOrEmpty(provider.PrimaryIPv6))
+            bool ipv6Modified = configureIpv6 && !string.IsNullOrEmpty(provider.PrimaryIPv6);
+            if (ipv6Modified)
             {
                 CommandOutput v6Cmd = RunProcess("netsh",
                     string.Format("interface ipv6 set dnsservers name=\"{0}\" source=static address={1} validate=no",
@@ -415,7 +456,7 @@ namespace VernierDNS
             bool dohOk = false;
             if (enableDoh && !string.IsNullOrEmpty(provider.DohTemplate))
             {
-                dohOk = ConfigureDohForProvider(provider);
+                dohOk = ConfigureDohForProvider(provider, configureIpv6);
             }
 
             FlushDnsCache();
@@ -425,7 +466,7 @@ namespace VernierDNS
                 bool verified = DnsWireBenchmark.VerifyServerResolution(provider.PrimaryIPv4, 53, 1500);
                 if (!verified)
                 {
-                    RestorePreviousDns(safeName, wasDhcp, prevIpv4, prevIpv6, configureIpv6);
+                    RestorePreviousDns(safeName, wasDhcp, wasIpv6Dhcp, prevIpv4, prevIpv6, ipv6Modified);
                     FlushDnsCache();
                     res.Success = false;
                     res.Message = wasDhcp || prevIpv4.Count == 0
@@ -447,7 +488,13 @@ namespace VernierDNS
             return res;
         }
 
-        private static void RestorePreviousDns(string safeName, bool wasDhcp, List<string> prevIpv4, List<string> prevIpv6, bool configureIpv6)
+        private static void RestorePreviousDns(
+            string safeName,
+            bool wasDhcp,
+            bool wasIpv6Dhcp,
+            List<string> prevIpv4,
+            List<string> prevIpv6,
+            bool rollbackIpv6)
         {
             if (wasDhcp || prevIpv4 == null || prevIpv4.Count == 0 || !IsValidIpv4(prevIpv4[0]))
             {
@@ -467,9 +514,9 @@ namespace VernierDNS
                 }
             }
 
-            if (configureIpv6)
+            if (rollbackIpv6)
             {
-                if (wasDhcp || prevIpv6 == null || prevIpv6.Count == 0 || !IsValidIpv6(prevIpv6[0]))
+                if (wasIpv6Dhcp || prevIpv6 == null || prevIpv6.Count == 0 || !IsValidIpv6(prevIpv6[0]))
                 {
                     RunProcess("netsh",
                         string.Format("interface ipv6 set dnsservers name=\"{0}\" source=dhcp", safeName));
@@ -536,8 +583,13 @@ namespace VernierDNS
             return res;
         }
 
-        private static bool ConfigureDohForProvider(DnsProvider provider)
+        private static bool ConfigureDohForProvider(DnsProvider provider, bool configureIpv6)
         {
+            if (provider == null || !IsValidDohTemplate(provider.DohTemplate))
+            {
+                return false;
+            }
+
             try
             {
                 using (RegistryKey key = Registry.LocalMachine.CreateSubKey(
@@ -553,17 +605,28 @@ namespace VernierDNS
             {
             }
 
-            bool primaryOk = ConfigureSingleDohIp(provider.PrimaryIPv4, provider.DohTemplate);
+            bool primaryV4Ok = ConfigureSingleDohIp(provider.PrimaryIPv4, provider.DohTemplate);
             if (!string.IsNullOrEmpty(provider.SecondaryIPv4))
             {
                 ConfigureSingleDohIp(provider.SecondaryIPv4, provider.DohTemplate);
             }
-            return primaryOk;
+
+            bool primaryV6Ok = false;
+            if (configureIpv6 && !string.IsNullOrEmpty(provider.PrimaryIPv6) && IsValidIpv6(provider.PrimaryIPv6))
+            {
+                primaryV6Ok = ConfigureSingleDohIp(provider.PrimaryIPv6, provider.DohTemplate);
+                if (!string.IsNullOrEmpty(provider.SecondaryIPv6) && IsValidIpv6(provider.SecondaryIPv6))
+                {
+                    ConfigureSingleDohIp(provider.SecondaryIPv6, provider.DohTemplate);
+                }
+            }
+
+            return primaryV4Ok || primaryV6Ok;
         }
 
         private static bool ConfigureSingleDohIp(string ip, string template)
         {
-            if (!IsValidIpv4(ip) || !IsValidDohTemplate(template))
+            if ((!IsValidIpv4(ip) && !IsValidIpv6(ip)) || !IsValidDohTemplate(template))
             {
                 return false;
             }
@@ -610,6 +673,14 @@ namespace VernierDNS
         {
             if (enable)
             {
+                if (string.IsNullOrEmpty(exePath) ||
+                    exePath.IndexOf('"') >= 0 ||
+                    exePath.IndexOf('\r') >= 0 ||
+                    exePath.IndexOf('\n') >= 0 ||
+                    exePath.IndexOf('\0') >= 0)
+                {
+                    return false;
+                }
                 CommandOutput cmd = RunProcess("schtasks",
                     string.Format("/Create /TN \"{0}\" /TR \"\\\"{1}\\\" --minimized\" /SC ONLOGON /RL HIGHEST /F",
                         AutoStartTaskName, exePath));
